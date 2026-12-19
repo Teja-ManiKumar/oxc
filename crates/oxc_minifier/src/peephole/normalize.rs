@@ -333,8 +333,7 @@ impl<'a> Normalize {
         {
             let all_declarations_are_only_read = decl.declarations.iter().all(|d| {
                 d.id.all_binding_identifiers(&mut |id| {
-                    ctx.scoping()
-                        .get_resolved_references(id.symbol_id())
+                    ctx.scoping_references_for_writes(id.symbol_id())
                         .all(|reference| reference.flags().is_read_only())
                 })
             });
@@ -423,7 +422,7 @@ impl<'a> Normalize {
             && let Some(ident) = call_expr.callee.get_identifier_reference()
             && let Some(symbol_id) = scoping.get_reference(ident.reference_id()).symbol_id()
             && no_side_effects.contains(&symbol_id)
-            && !scoping.symbol_is_mutated(symbol_id)
+            && !ctx.scoping_symbol_is_mutated(symbol_id)
         {
             call_expr.pure = true;
             ctx.notice_change();
@@ -446,7 +445,7 @@ impl<'a> Normalize {
             // Apply `/* #__NO_SIDE_EFFECTS__ */`
             // Same as calls: the annotation is invalid once the binding is reassigned.
             if ctx.scoping().no_side_effects().contains(&symbol_id)
-                && !ctx.scoping().symbol_is_mutated(symbol_id)
+                && !ctx.scoping_symbol_is_mutated(symbol_id)
             {
                 new_expr.pure = true;
                 ctx.notice_change();
