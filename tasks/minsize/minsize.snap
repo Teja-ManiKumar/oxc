@@ -8,7 +8,7 @@ Original    | Minified    | Gzip        | Brotli      | Iterations  | File
 
 342.15 kB   | 113,691 B   | 41,824 B    | 37,226 B    |           3 | vue.js
 
-544.10 kB   | 68,560 B    | 24,388 B    | 21,840 B    |           2 | lodash.js
+544.10 kB   | 68,550 B    | 24,380 B    | 21,799 B    |           2 | lodash.js
 
 555.77 kB   | 260,164 B   | 86,406 B    | 73,040 B    |           3 | d3.js
 
