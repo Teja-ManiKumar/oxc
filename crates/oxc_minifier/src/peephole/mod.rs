@@ -26,7 +26,7 @@ mod substitute_alternate_syntax;
 
 use oxc_syntax::{scope::ScopeId, symbol::SymbolId};
 
-use oxc_allocator::{ArenaVec, TakeIn};
+use oxc_allocator::{ArenaVec, GetAllocator, TakeIn};
 use oxc_ast::ast::*;
 use oxc_ecmascript::constant_evaluation::{ConstantEvaluation, IsLiteralValue};
 use oxc_ecmascript::side_effects::MayHaveSideEffectsContext;
@@ -336,289 +336,8 @@ impl<'a> PeepholeOptimizations {
     }
 }
 
-impl<'a> Traverse<'a> for PeepholeOptimizations {
-    fn enter_program(&mut self, program: &mut Program<'a>, ctx: &mut TraverseCtx<'a>) {
-        // Any module loader (`import`, `export * from`, `export … from`) can, on a
-        // cycle, evaluate a foreign module that observes a not-yet-assigned binding
-        // our exports close over. So the program root starts its prelude "unsafe"
-        // when the body has any loader, preventing propagation into closures.
-        // Loaders are hoisted, so scan the whole current body each pass (an
-        // import may follow a leading var, or an earlier pass may remove one).
-        let module_has_loaders = program
-            .body
-            .iter()
-            .any(|s| s.as_module_declaration().is_some_and(|m| m.source().is_some()));
-        // `enter`/`exit_function_body` are balanced, so the stack is back to its
-        // single program-root entry by the next pass; reset it in place rather
-        // than reallocating (matching the `reset`/`clear` above).
-        *ctx.state.body_frames.last_mut() = BodyFrame {
-            hoisted_var_inlining_unsafe: module_has_loaders,
-            ..BodyFrame::new(ctx.scoping().root_scope_id())
-        };
-        // `PassChanges` is managed by pass completion, not reset per
-        // traversal.
-    }
-
-    fn enter_function_body(&mut self, body: &mut FunctionBody<'a>, ctx: &mut TraverseCtx<'a>) {
-        let mut frame = BodyFrame::new(ctx.current_scope_id());
-        if !ctx.current_scope_flags().is_strict_mode() {
-            frame.annex_b_functions =
-                inline_function::collect_nested_annex_b_functions(&body.statements);
-        }
-        if Self::derived_constructor_this_scope(ctx).is_some() {
-            frame.this_initialized_at = body.statements.iter().find_map(|stmt| match stmt {
-                Statement::ExpressionStatement(stmt) => {
-                    Self::unconditional_super_call_end(&stmt.expression)
-                }
-                _ => None,
-            });
-        }
-        ctx.state.body_frames.push(frame);
-    }
-
-    fn exit_function_body(&mut self, _body: &mut FunctionBody<'a>, ctx: &mut TraverseCtx<'a>) {
-        ctx.state.body_frames.pop();
-    }
-
-    fn enter_static_block(&mut self, block: &mut StaticBlock<'a>, ctx: &mut TraverseCtx<'a>) {
-        ctx.state.body_frames.push(BodyFrame::new(block.scope_id()));
-    }
-
-    fn exit_static_block(&mut self, _block: &mut StaticBlock<'a>, ctx: &mut TraverseCtx<'a>) {
-        ctx.state.body_frames.pop();
-    }
-
-    fn enter_arrow_function_body(
-        &mut self,
-        body: &mut ArrowFunctionBody<'a>,
-        ctx: &mut TraverseCtx<'a>,
-    ) {
-        let Some(expr) = body.as_expression() else { return };
-        let mut frame = BodyFrame::new(ctx.current_scope_id());
-        if Self::derived_constructor_this_scope(ctx).is_some() {
-            frame.this_initialized_at = Self::unconditional_super_call_end(expr);
-        }
-        ctx.state.body_frames.push(frame);
-    }
-
-    fn exit_arrow_function_body(
-        &mut self,
-        body: &mut ArrowFunctionBody<'a>,
-        ctx: &mut TraverseCtx<'a>,
-    ) {
-        let Some(expr) = body.as_expression_mut() else { return };
-        if let Some(vars) = ctx.state.body_frames.last_mut().iife_vars.take() {
-            let declaration = Statement::VariableDeclaration(vars);
-            let span = expr.span();
-            let result = expr.take_in(ctx);
-            let ret = Statement::new_return_statement(span, Some(result), ctx);
-            let mut statements = ArenaVec::from_array_in([declaration, ret], ctx);
-            Self::minimize_statements(&mut statements, ctx);
-            *body = ArrowFunctionBody::new_function_body(span, [], statements, ctx);
-        }
-        ctx.state.body_frames.pop();
-    }
-
-    fn exit_program(&mut self, program: &mut Program<'a>, ctx: &mut TraverseCtx<'a>) {
-        ObjectReads::finish_pass(ctx);
-        // skip merging import / export for cjs and scripts as they can't contain import stmt
-        if !ctx.source_type().is_script() && !ctx.source_type().is_commonjs() {
-            Self::merge_imports(&mut program.body, ctx);
-            Self::merge_import_export(&mut program.body, ctx);
-        }
-        // Private member usage is collected only in full optimization mode.
-        debug_assert!(ctx.is_tree_shake_only() || ctx.state.private_member_usage.is_at_root());
-    }
-
-    fn exit_statements(
-        &mut self,
-        stmts: &mut ArenaVec<'a, Statement<'a>>,
-        ctx: &mut TraverseCtx<'a>,
-    ) {
-        if ctx.parent().is_function_body()
-            && let Some(vars) = ctx.state.body_frames.last_mut().iife_vars.take()
-        {
-            stmts.insert(0, Statement::VariableDeclaration(vars));
-        }
-        // Statement-list rewrites can revisit a statement after later declarators were
-        // traversed, so the in-order initialization proof must stay conservative here.
-        let was_reprocessing = std::mem::replace(&mut ctx.state.reprocessing_statements, true);
-        Self::inline_single_use_declarations(stmts, ctx);
-        Self::minimize_statements(stmts, ctx);
-        ctx.state.reprocessing_statements = was_reprocessing;
-    }
-
-    fn enter_statement(&mut self, stmt: &mut Statement<'a>, ctx: &mut TraverseCtx<'a>) {
-        Self::keep_track_of_pure_functions(stmt, false, ctx);
-    }
-
-    fn exit_statement(&mut self, stmt: &mut Statement<'a>, ctx: &mut TraverseCtx<'a>) {
-        if ctx.is_tree_shake_only() {
-            match stmt {
-                Statement::BlockStatement(_) => Self::try_optimize_block(stmt, ctx),
-                Statement::IfStatement(_) => Self::try_fold_if(stmt, ctx),
-                Statement::ForStatement(_) => Self::try_fold_for(stmt, ctx),
-                Statement::TryStatement(_) => Self::try_fold_try(stmt, ctx),
-                Statement::LabeledStatement(_) => Self::try_fold_labeled(stmt, ctx),
-                Statement::SwitchStatement(_) => {
-                    Self::drop_unreachable_switch_cases(stmt, ctx);
-                    Self::try_fold_switch(stmt, ctx);
-                }
-                Statement::FunctionDeclaration(_) => {
-                    Self::keep_track_of_pure_functions(stmt, true, ctx);
-                    Self::remove_unused_function_declaration(stmt, ctx);
-                }
-                Statement::VariableDeclaration(_) => {
-                    Self::keep_track_of_pure_functions(stmt, true, ctx);
-                }
-                Statement::ClassDeclaration(_) => {
-                    Self::remove_unused_class_declaration(stmt, ctx);
-                }
-                Statement::ExpressionStatement(_) => {
-                    Self::try_fold_expression_stmt(stmt, ctx);
-                }
-                Statement::ImportDeclaration(_) => {
-                    Self::remove_unused_import_specifiers(stmt, ctx);
-                }
-                _ => {}
-            }
-        } else {
-            match stmt {
-                Statement::BlockStatement(_) => Self::try_optimize_block(stmt, ctx),
-                Statement::IfStatement(s) => {
-                    Self::minimize_expression_in_boolean_context(&mut s.test, ctx);
-                    Self::try_fold_if(stmt, ctx);
-                    Self::try_minimize_if(stmt, ctx);
-                }
-                Statement::WhileStatement(s) => {
-                    Self::drop_trailing_jump_in_body(&mut s.body, Jump::Continue, ctx);
-                    Self::minimize_expression_in_boolean_context(&mut s.test, ctx);
-                }
-                Statement::ForStatement(s) => {
-                    Self::drop_trailing_jump_in_body(&mut s.body, Jump::Continue, ctx);
-                    if let Some(test) = &mut s.test {
-                        Self::minimize_expression_in_boolean_context(test, ctx);
-                    }
-                    Self::try_fold_for(stmt, ctx);
-                }
-                Statement::ForInStatement(for_in) => {
-                    Self::drop_trailing_jump_in_body(&mut for_in.body, Jump::Continue, ctx);
-                }
-                Statement::ForOfStatement(for_of) => {
-                    Self::drop_trailing_jump_in_body(&mut for_of.body, Jump::Continue, ctx);
-                }
-                Statement::DoWhileStatement(s) => {
-                    Self::drop_trailing_jump_in_body(&mut s.body, Jump::Continue, ctx);
-                    if s.test.get_side_free_boolean_value(ctx) == Some(false) {
-                        Self::drop_trailing_jump_in_body(&mut s.body, Jump::Break, ctx);
-                    }
-                    Self::minimize_expression_in_boolean_context(&mut s.test, ctx);
-                }
-                Statement::TryStatement(_) => Self::try_fold_try(stmt, ctx),
-                Statement::LabeledStatement(_) => {
-                    Self::try_fold_labeled(stmt, ctx);
-                    Self::remove_unused_label(stmt, ctx);
-                }
-                Statement::SwitchStatement(_) => {
-                    Self::drop_unreachable_switch_cases(stmt, ctx);
-                    Self::merge_identical_switch_cases(stmt, ctx);
-                    Self::try_fold_switch(stmt, ctx);
-                    Self::fold_switch_with_default_to_if(stmt, ctx);
-                }
-                Statement::FunctionDeclaration(f) => {
-                    Self::init_function_declaration_symbol_value(f.id.as_ref(), ctx);
-                    Self::remove_unused_function_declaration(stmt, ctx);
-                }
-                Statement::ClassDeclaration(c) => {
-                    Self::init_class_declaration_symbol_value(c, ctx);
-                    Self::remove_unused_class_declaration(stmt, ctx);
-                }
-                Statement::ImportDeclaration(_) => Self::remove_unused_import_specifiers(stmt, ctx),
-                _ => {}
-            }
-            Self::try_fold_expression_stmt(stmt, ctx);
-            if let Statement::ExpressionStatement(expression) = stmt
-                && let Expression::CallExpression(call) = &mut expression.expression
-                && let Some(block) = Self::take_iife_block(call, ctx.current_scope_id(), ctx)
-            {
-                ctx.replace_statement(stmt, block);
-            }
-        }
-
-        // Maintain the per-body declarative-prelude flag used by
-        // `hoisted_var_value`.
-        if Self::in_declarative_prelude(ctx) && !Self::is_declarative_body_statement(stmt, ctx) {
-            ctx.state.body_frames.last_mut().hoisted_var_inlining_unsafe = true;
-        }
-    }
-
-    fn exit_for_statement(&mut self, stmt: &mut ForStatement<'a>, ctx: &mut TraverseCtx<'a>) {
-        if ctx.is_tree_shake_only() {
-            return;
-        }
-        Self::substitute_for_statement(stmt, ctx);
-        Self::minimize_for_statement(stmt, ctx);
-    }
-
-    fn exit_return_statement(&mut self, stmt: &mut ReturnStatement<'a>, ctx: &mut TraverseCtx<'a>) {
-        if ctx.is_tree_shake_only() {
-            return;
-        }
-        Self::substitute_return_statement(stmt, ctx);
-    }
-
-    fn exit_variable_declaration(
-        &mut self,
-        decl: &mut VariableDeclaration<'a>,
-        ctx: &mut TraverseCtx<'a>,
-    ) {
-        if ctx.is_tree_shake_only() {
-            return;
-        }
-        Self::substitute_variable_declaration(decl, ctx);
-        if Self::is_statement_body(ctx.parent()) {
-            for declarator in decl.declarations.iter_mut().skip(1) {
-                if let Some(init) = &mut declarator.init
-                    && Self::starts_with_plain_assignment(init)
-                {
-                    Self::compact_sequence(init, ctx);
-                }
-            }
-        }
-    }
-
-    fn exit_variable_declarator(
-        &mut self,
-        decl: &mut VariableDeclarator<'a>,
-        ctx: &mut TraverseCtx<'a>,
-    ) {
-        Self::init_symbol_value(decl, ctx);
-        // Per-declarator update of the body-unsafe flag. Catches multi-declarator
-        // statements (`var [x=call()] = '', flag = true;`, possibly produced by
-        // join-vars) where an earlier declarator runs user code via a
-        // destructuring default or non-literal init — the per-statement check
-        // would fire too late for subsequent declarators' `init_symbol_value`.
-        if Self::in_declarative_prelude(ctx) && !Self::is_declarative_variable_declarator(decl, ctx)
-        {
-            ctx.state.body_frames.last_mut().hoisted_var_inlining_unsafe = true;
-        }
-    }
-
-    fn enter_identifier_reference(
-        &mut self,
-        ident: &mut IdentifierReference<'a>,
-        ctx: &mut TraverseCtx<'a>,
-    ) {
-        if let Some(symbol_id) = ctx.scoping().get_reference(ident.reference_id()).symbol_id() {
-            ctx.state.symbols.seen_references.set_bit(symbol_id.index());
-        }
-    }
-
-    fn enter_expression(&mut self, expr: &mut Expression<'a>, ctx: &mut TraverseCtx<'a>) {
-        Self::unwrap_iife_with_local(expr, ctx);
-    }
-
-    fn exit_expression(&mut self, expr: &mut Expression<'a>, ctx: &mut TraverseCtx<'a>) {
+impl<'a> PeepholeOptimizations {
+    fn exit_expression_impl(expr: &mut Expression<'a>, ctx: &mut TraverseCtx<'a>) {
         // Tree-shaking mode: fewer passes than full minify below. Only the ones
         // that remove code, plus the constant folds those removals need. The
         // folds stay on because the removal passes don't evaluate compound
@@ -762,6 +481,351 @@ impl<'a> Traverse<'a> for PeepholeOptimizations {
                 _ => {}
             }
         }
+    }
+
+    /// Settle, within the current pass, rewrites that statement-list
+    /// minimization enables in tree-shake-only mode.
+    ///
+    /// `minimize_statements` inlines single-use bindings and drops statements
+    /// after the traversal has already exited them, so the folds that those
+    /// rewrites enable would otherwise run only in the next pass. Re-walking
+    /// this list with the real traversal settles those rewrites here, with the
+    /// ancestor stack and scopes the parent-sensitive passes need. Nested lists
+    /// are re-walked as part of this walk and only minimize, so the settle
+    /// stays linear in the list.
+    fn resettle_statements_after_rewrites(
+        &mut self,
+        stmts: &mut ArenaVec<'a, Statement<'a>>,
+        ctx: &mut TraverseCtx<'a>,
+        changes_on_entry: u32,
+    ) {
+        if !ctx.is_tree_shake_only()
+            || ctx.state.resettling_statements
+            || ctx.state.pass_changes.ast_changes == changes_on_entry
+        {
+            return;
+        }
+        ctx.state.resettling_statements = true;
+        // Bounded: every round but the last must change the AST, and the
+        // fixed-point loop remains the fallback for anything left.
+        for _ in 0..8 {
+            let before = ctx.state.pass_changes.ast_changes;
+            // A new pass starts with empty values. Leaving this pass's values
+            // in place lets the re-walk drop a write that the next pass keeps,
+            // because the declaration that initializes the value is visited
+            // after the write (`x = 10; throw e; var x`).
+            let saved = ctx.state.symbols.suspend_pass_scratch(ctx.allocator());
+            // SAFETY: called from `exit_statements` for this list, while the
+            // generated walk still has the list's parent on the ancestor stack.
+            unsafe { crate::generated::rewalk_statements(self, stmts, ctx) };
+            ctx.state.symbols.resume_pass_scratch(saved);
+            if ctx.state.pass_changes.ast_changes == before {
+                break;
+            }
+        }
+        ctx.state.resettling_statements = false;
+    }
+
+    /// Tree-shake-only statement exit passes.
+    fn exit_statement_tree_shake_only(stmt: &mut Statement<'a>, ctx: &mut TraverseCtx<'a>) {
+        match stmt {
+            Statement::BlockStatement(_) => Self::try_optimize_block(stmt, ctx),
+            Statement::IfStatement(_) => Self::try_fold_if(stmt, ctx),
+            Statement::ForStatement(_) => Self::try_fold_for(stmt, ctx),
+            Statement::TryStatement(_) => Self::try_fold_try(stmt, ctx),
+            Statement::LabeledStatement(_) => Self::try_fold_labeled(stmt, ctx),
+            Statement::SwitchStatement(_) => {
+                Self::drop_unreachable_switch_cases(stmt, ctx);
+                Self::try_fold_switch(stmt, ctx);
+            }
+            Statement::FunctionDeclaration(_) => {
+                Self::keep_track_of_pure_functions(stmt, true, ctx);
+                Self::remove_unused_function_declaration(stmt, ctx);
+            }
+            Statement::VariableDeclaration(_) => {
+                Self::keep_track_of_pure_functions(stmt, true, ctx);
+            }
+            Statement::ClassDeclaration(_) => {
+                Self::remove_unused_class_declaration(stmt, ctx);
+            }
+            Statement::ExpressionStatement(_) => {
+                Self::try_fold_expression_stmt(stmt, ctx);
+            }
+            Statement::ImportDeclaration(_) => {
+                Self::remove_unused_import_specifiers(stmt, ctx);
+            }
+            _ => {}
+        }
+    }
+}
+
+impl<'a> Traverse<'a> for PeepholeOptimizations {
+    fn enter_program(&mut self, program: &mut Program<'a>, ctx: &mut TraverseCtx<'a>) {
+        // Any module loader (`import`, `export * from`, `export … from`) can, on a
+        // cycle, evaluate a foreign module that observes a not-yet-assigned binding
+        // our exports close over. So the program root starts its prelude "unsafe"
+        // when the body has any loader, preventing propagation into closures.
+        // Loaders are hoisted, so scan the whole current body each pass (an
+        // import may follow a leading var, or an earlier pass may remove one).
+        let module_has_loaders = program
+            .body
+            .iter()
+            .any(|s| s.as_module_declaration().is_some_and(|m| m.source().is_some()));
+        // `enter`/`exit_function_body` are balanced, so the stack is back to its
+        // single program-root entry by the next pass; reset it in place rather
+        // than reallocating (matching the `reset`/`clear` above).
+        *ctx.state.body_frames.last_mut() = BodyFrame {
+            hoisted_var_inlining_unsafe: module_has_loaders,
+            ..BodyFrame::new(ctx.scoping().root_scope_id())
+        };
+        // `PassChanges` is managed by pass completion, not reset per
+        // traversal.
+    }
+
+    fn enter_function_body(&mut self, body: &mut FunctionBody<'a>, ctx: &mut TraverseCtx<'a>) {
+        let mut frame = BodyFrame::new(ctx.current_scope_id());
+        if !ctx.current_scope_flags().is_strict_mode() {
+            frame.annex_b_functions =
+                inline_function::collect_nested_annex_b_functions(&body.statements);
+        }
+        if Self::derived_constructor_this_scope(ctx).is_some() {
+            frame.this_initialized_at = body.statements.iter().find_map(|stmt| match stmt {
+                Statement::ExpressionStatement(stmt) => {
+                    Self::unconditional_super_call_end(&stmt.expression)
+                }
+                _ => None,
+            });
+        }
+        ctx.state.body_frames.push(frame);
+    }
+
+    fn exit_function_body(&mut self, _body: &mut FunctionBody<'a>, ctx: &mut TraverseCtx<'a>) {
+        ctx.state.body_frames.pop();
+    }
+
+    fn enter_static_block(&mut self, block: &mut StaticBlock<'a>, ctx: &mut TraverseCtx<'a>) {
+        ctx.state.body_frames.push(BodyFrame::new(block.scope_id()));
+    }
+
+    fn exit_static_block(&mut self, _block: &mut StaticBlock<'a>, ctx: &mut TraverseCtx<'a>) {
+        ctx.state.body_frames.pop();
+    }
+
+    fn enter_arrow_function_body(
+        &mut self,
+        body: &mut ArrowFunctionBody<'a>,
+        ctx: &mut TraverseCtx<'a>,
+    ) {
+        let Some(expr) = body.as_expression() else { return };
+        let mut frame = BodyFrame::new(ctx.current_scope_id());
+        if Self::derived_constructor_this_scope(ctx).is_some() {
+            frame.this_initialized_at = Self::unconditional_super_call_end(expr);
+        }
+        ctx.state.body_frames.push(frame);
+    }
+
+    fn exit_arrow_function_body(
+        &mut self,
+        body: &mut ArrowFunctionBody<'a>,
+        ctx: &mut TraverseCtx<'a>,
+    ) {
+        let Some(expr) = body.as_expression_mut() else { return };
+        if let Some(vars) = ctx.state.body_frames.last_mut().iife_vars.take() {
+            let declaration = Statement::VariableDeclaration(vars);
+            let span = expr.span();
+            let result = expr.take_in(ctx);
+            let ret = Statement::new_return_statement(span, Some(result), ctx);
+            let mut statements = ArenaVec::from_array_in([declaration, ret], ctx);
+            Self::minimize_statements(&mut statements, ctx);
+            *body = ArrowFunctionBody::new_function_body(span, [], statements, ctx);
+        }
+        ctx.state.body_frames.pop();
+    }
+
+    fn exit_program(&mut self, program: &mut Program<'a>, ctx: &mut TraverseCtx<'a>) {
+        ObjectReads::finish_pass(ctx);
+        // skip merging import / export for cjs and scripts as they can't contain import stmt
+        if !ctx.source_type().is_script() && !ctx.source_type().is_commonjs() {
+            Self::merge_imports(&mut program.body, ctx);
+            Self::merge_import_export(&mut program.body, ctx);
+        }
+        // Private member usage is collected only in full optimization mode.
+        debug_assert!(ctx.is_tree_shake_only() || ctx.state.private_member_usage.is_at_root());
+    }
+
+    fn exit_statements(
+        &mut self,
+        stmts: &mut ArenaVec<'a, Statement<'a>>,
+        ctx: &mut TraverseCtx<'a>,
+    ) {
+        if ctx.parent().is_function_body()
+            && let Some(vars) = ctx.state.body_frames.last_mut().iife_vars.take()
+        {
+            stmts.insert(0, Statement::VariableDeclaration(vars));
+        }
+        // Statement-list rewrites can revisit a statement after later declarators were
+        // traversed, so the in-order initialization proof must stay conservative here.
+        let was_reprocessing = std::mem::replace(&mut ctx.state.reprocessing_statements, true);
+        Self::inline_single_use_declarations(stmts, ctx);
+        Self::minimize_statements(stmts, ctx);
+        let changes_on_entry = ctx.state.statement_list_changes.pop().unwrap_or(0);
+        self.resettle_statements_after_rewrites(stmts, ctx, changes_on_entry);
+        ctx.state.reprocessing_statements = was_reprocessing;
+    }
+
+    fn enter_statements(
+        &mut self,
+        _stmts: &mut ArenaVec<'a, Statement<'a>>,
+        ctx: &mut TraverseCtx<'a>,
+    ) {
+        ctx.state.statement_list_changes.push(ctx.state.pass_changes.ast_changes);
+    }
+
+    fn enter_statement(&mut self, stmt: &mut Statement<'a>, ctx: &mut TraverseCtx<'a>) {
+        Self::keep_track_of_pure_functions(stmt, false, ctx);
+    }
+
+    fn exit_statement(&mut self, stmt: &mut Statement<'a>, ctx: &mut TraverseCtx<'a>) {
+        if ctx.is_tree_shake_only() {
+            Self::exit_statement_tree_shake_only(stmt, ctx);
+        } else {
+            match stmt {
+                Statement::BlockStatement(_) => Self::try_optimize_block(stmt, ctx),
+                Statement::IfStatement(s) => {
+                    Self::minimize_expression_in_boolean_context(&mut s.test, ctx);
+                    Self::try_fold_if(stmt, ctx);
+                    Self::try_minimize_if(stmt, ctx);
+                }
+                Statement::WhileStatement(s) => {
+                    Self::drop_trailing_jump_in_body(&mut s.body, Jump::Continue, ctx);
+                    Self::minimize_expression_in_boolean_context(&mut s.test, ctx);
+                }
+                Statement::ForStatement(s) => {
+                    Self::drop_trailing_jump_in_body(&mut s.body, Jump::Continue, ctx);
+                    if let Some(test) = &mut s.test {
+                        Self::minimize_expression_in_boolean_context(test, ctx);
+                    }
+                    Self::try_fold_for(stmt, ctx);
+                }
+                Statement::ForInStatement(for_in) => {
+                    Self::drop_trailing_jump_in_body(&mut for_in.body, Jump::Continue, ctx);
+                }
+                Statement::ForOfStatement(for_of) => {
+                    Self::drop_trailing_jump_in_body(&mut for_of.body, Jump::Continue, ctx);
+                }
+                Statement::DoWhileStatement(s) => {
+                    Self::drop_trailing_jump_in_body(&mut s.body, Jump::Continue, ctx);
+                    if s.test.get_side_free_boolean_value(ctx) == Some(false) {
+                        Self::drop_trailing_jump_in_body(&mut s.body, Jump::Break, ctx);
+                    }
+                    Self::minimize_expression_in_boolean_context(&mut s.test, ctx);
+                }
+                Statement::TryStatement(_) => Self::try_fold_try(stmt, ctx),
+                Statement::LabeledStatement(_) => {
+                    Self::try_fold_labeled(stmt, ctx);
+                    Self::remove_unused_label(stmt, ctx);
+                }
+                Statement::SwitchStatement(_) => {
+                    Self::drop_unreachable_switch_cases(stmt, ctx);
+                    Self::merge_identical_switch_cases(stmt, ctx);
+                    Self::try_fold_switch(stmt, ctx);
+                    Self::fold_switch_with_default_to_if(stmt, ctx);
+                }
+                Statement::FunctionDeclaration(f) => {
+                    Self::init_function_declaration_symbol_value(f.id.as_ref(), ctx);
+                    Self::remove_unused_function_declaration(stmt, ctx);
+                }
+                Statement::ClassDeclaration(c) => {
+                    Self::init_class_declaration_symbol_value(c, ctx);
+                    Self::remove_unused_class_declaration(stmt, ctx);
+                }
+                Statement::ImportDeclaration(_) => Self::remove_unused_import_specifiers(stmt, ctx),
+                _ => {}
+            }
+            Self::try_fold_expression_stmt(stmt, ctx);
+            if let Statement::ExpressionStatement(expression) = stmt
+                && let Expression::CallExpression(call) = &mut expression.expression
+                && let Some(block) = Self::take_iife_block(call, ctx.current_scope_id(), ctx)
+            {
+                ctx.replace_statement(stmt, block);
+            }
+        }
+
+        // Maintain the per-body declarative-prelude flag used by
+        // `hoisted_var_value`.
+        if Self::in_declarative_prelude(ctx) && !Self::is_declarative_body_statement(stmt, ctx) {
+            ctx.state.body_frames.last_mut().hoisted_var_inlining_unsafe = true;
+        }
+    }
+
+    fn exit_for_statement(&mut self, stmt: &mut ForStatement<'a>, ctx: &mut TraverseCtx<'a>) {
+        if ctx.is_tree_shake_only() {
+            return;
+        }
+        Self::substitute_for_statement(stmt, ctx);
+        Self::minimize_for_statement(stmt, ctx);
+    }
+
+    fn exit_return_statement(&mut self, stmt: &mut ReturnStatement<'a>, ctx: &mut TraverseCtx<'a>) {
+        if ctx.is_tree_shake_only() {
+            return;
+        }
+        Self::substitute_return_statement(stmt, ctx);
+    }
+
+    fn exit_variable_declaration(
+        &mut self,
+        decl: &mut VariableDeclaration<'a>,
+        ctx: &mut TraverseCtx<'a>,
+    ) {
+        if ctx.is_tree_shake_only() {
+            return;
+        }
+        Self::substitute_variable_declaration(decl, ctx);
+        if Self::is_statement_body(ctx.parent()) {
+            for declarator in decl.declarations.iter_mut().skip(1) {
+                if let Some(init) = &mut declarator.init
+                    && Self::starts_with_plain_assignment(init)
+                {
+                    Self::compact_sequence(init, ctx);
+                }
+            }
+        }
+    }
+
+    fn exit_variable_declarator(
+        &mut self,
+        decl: &mut VariableDeclarator<'a>,
+        ctx: &mut TraverseCtx<'a>,
+    ) {
+        Self::init_symbol_value(decl, ctx);
+        // Per-declarator update of the body-unsafe flag. Catches multi-declarator
+        // statements (`var [x=call()] = '', flag = true;`, possibly produced by
+        // join-vars) where an earlier declarator runs user code via a
+        // destructuring default or non-literal init — the per-statement check
+        // would fire too late for subsequent declarators' `init_symbol_value`.
+        if Self::in_declarative_prelude(ctx) && !Self::is_declarative_variable_declarator(decl, ctx)
+        {
+            ctx.state.body_frames.last_mut().hoisted_var_inlining_unsafe = true;
+        }
+    }
+
+    fn enter_identifier_reference(
+        &mut self,
+        ident: &mut IdentifierReference<'a>,
+        ctx: &mut TraverseCtx<'a>,
+    ) {
+        if let Some(symbol_id) = ctx.scoping().get_reference(ident.reference_id()).symbol_id() {
+            ctx.state.symbols.seen_references.set_bit(symbol_id.index());
+        }
+    }
+
+    fn enter_expression(&mut self, expr: &mut Expression<'a>, ctx: &mut TraverseCtx<'a>) {
+        Self::unwrap_iife_with_local(expr, ctx);
+    }
+
+    fn exit_expression(&mut self, expr: &mut Expression<'a>, ctx: &mut TraverseCtx<'a>) {
+        Self::exit_expression_impl(expr, ctx);
     }
 
     fn enter_call_expression(&mut self, e: &mut CallExpression<'a>, ctx: &mut TraverseCtx<'a>) {
